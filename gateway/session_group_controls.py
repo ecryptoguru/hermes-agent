@@ -148,8 +148,70 @@ def _profile_room_rows(sibling, store, subject, include_disbanded) -> list[dict[
             and same_owner(owner, subject)]
 
 
+_READER_PATIENCE_S = 1.0
+
+
+def _discovered_host_profiles(authority, home):
+    """``[(name, home)]`` for profiles on this host that this process does not serve: the rest of the
+    roster ``profiles.list`` names (default root, named profile dirs, configured hosted-room homes).
+    A one-gateway-per-profile host has one authority here and the other profiles only on disk."""
+    from hermes_cli.profiles import _get_default_hermes_home
+    from gateway.session_authorities import local_bots, served_profile_name
+
+    runner = getattr(authority, 'runner', None)
+    served_names = {served_profile_name(authority.profile_id)}
+    served_homes = {Path(home).resolve()}
+    if getattr(runner, 'session_authorities', None) is not None:
+        for bot in local_bots(runner):
+            served_names.add(bot.name)
+            served_homes.add(Path(bot.home).resolve())
+    discovered: list[tuple[str, Path]] = []
+
+    def add(name, target):
+        if not name or not isinstance(target, Path):
+            return
+        resolved = target.resolve(strict=False)
+        if name in served_names or resolved in served_homes:
+            return
+        served_homes.add(resolved)
+        discovered.append((name, resolved))
+
+    service = getattr(authority, 'hosted_room_service', None)
+    if service is not None:
+        for configured, target in service.profile_homes().items():
+            add(configured, Path(target))
+    root = _get_default_hermes_home()
+    if root.is_dir():
+        add('default', root)
+    for target in _named_profile_dirs():
+        add(target.name, target)
+    return discovered
+
+
+def _peer_profile_room_rows(home, subject, include_disbanded):
+    """Rooms an unserved local profile's own store holds for *subject*, through an owned read-only
+    handle (never creates, migrates or repairs; another profile stays an island)."""
+    from gateway import hosted_rooms as rooms
+    from gateway.owner_identity import same_owner
+    from persistence_assembly import open_persistence_reader, profile_scope, store_exists
+    if not store_exists(profile_scope(home=home)):
+        return []  # a profile with no store yet is a read empty inventory, not an unread one
+    rows: list[dict[str, Any]] = []
+    with open_persistence_reader(home, patience_s=_READER_PATIENCE_S) as store:
+        while True:
+            page = rooms.list_rooms(store, placement='profile', include_disbanded=include_disbanded,
+                                    limit=rooms.MAX_ROOM_LIST_LIMIT, offset=len(rows))
+            rows.extend(page)
+            if len(page) < rooms.MAX_ROOM_LIST_LIMIT:
+                break
+        # Same rule as a served sibling's listing: an unclaimed or foreign room is not disclosed.
+        return [room for room in rows if (owner := store.hosted_rooms.owner(room['room_id'])) is not None
+                and same_owner(owner, subject)]
+
+
 def _list_all_groups(authority, actor, params, *, host_scope=False):
-    """Merge the hosted room inventory of the local profiles this gateway serves (host scope only)."""
+    """Merge the hosted room inventory of the profiles this host serves (host scope only): local
+    authorities in this process plus unserved profiles discovered on disk, read bounded and read-only."""
     if not host_scope:
         raise AuthorityRefusal('permission_denied')
     from gateway import hosted_rooms as rooms
@@ -170,9 +232,22 @@ def _list_all_groups(authority, actor, params, *, host_scope=False):
     for profile, sibling in profiles:
         store = getattr(sibling, 'persistence', None)
         if store is None:
+            unread.append(profile)
             continue
         try:
             result = _profile_room_rows(sibling, store, actor.subject, include_disbanded)
+        except Exception:  # health: allow BLE001 -- one broken profile must not hide the others
+            logger.warning('groups.list_all could not read rooms for profile %s', profile, exc_info=True)
+            unread.append(profile)
+            continue
+        for room in result:
+            room_id = room['room_id']
+            previous = newest.get(room_id)
+            if previous is None or room['updated_at'] > previous['updated_at']:
+                newest[room_id] = {**room, 'profile': profile}
+    for profile, target in _discovered_host_profiles(authority, Path(authority.profile_id)):
+        try:
+            result = _peer_profile_room_rows(target, actor.subject, include_disbanded)
         except Exception:  # health: allow BLE001 -- one broken profile must not hide the others
             logger.warning('groups.list_all could not read rooms for profile %s', profile, exc_info=True)
             unread.append(profile)
